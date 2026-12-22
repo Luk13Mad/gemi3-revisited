@@ -14,6 +14,8 @@ Constructs containing non-targeting controls (`NC1`, `NC2`, ...) are retained au
 
 ## Quick start
 
+See **[USAGE_GUIDE.md](USAGE_GUIDE.md)** for a complete guide (for both researchers and AI agents) on formatting your own 3-way CRISPR screen, choosing between `ModelB` and `ModelC`, running QC checks, and interpreting `pip` / `pan_pip` / one-sided FDRs.
+
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"

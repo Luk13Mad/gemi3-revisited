@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from Gemi3 import ModelA, ModelB, ScreenData, load_in4mer, load_kuzmin_2018, load_zhou_2020, score_interactions, simulate_screen
+from Gemi3 import ModelA, ModelB, ModelC, ScreenData, load_in4mer, load_kuzmin_2018, load_zhou_2020, score_interactions, simulate_screen
 from Gemi3.models import PriorConfig
 
 
@@ -237,3 +237,33 @@ def test_kuzmin_2018_trigenic_correlation() -> None:
     rho_b = float(spearmanr(sc_b["effect"], sc_b["tau"]).statistic)
     assert rho_b > rho_a, f"Expected Model B ({rho_b:.3f}) to beat Model A ({rho_a:.3f}) vs Kuzmin tau"
     assert rho_b > 0.35
+
+
+def test_model_c_spike_and_slab_perfect_synthetic_separation() -> None:
+    syn = simulate_screen(
+        n_genes=10,
+        guides_per_gene=2,
+        n_samples=3,
+        n_2way_hits=4,
+        n_3way_hits=3,
+        effect_2way=-1.2,
+        effect_3way=-1.5,
+        noise_sd=0.15,
+        seed=42,
+    )
+    fit = ModelC(
+        syn.data,
+        priors=PriorConfig(tau_spike=500.0, tau_slab=1.0),
+        empirical_bayes=True,
+        warmup_iters=5,
+    ).fit(max_iter=100, tol=1e-5)
+
+    _assert_elbo_monotonic(fit.elbo_history[5:])
+    assert fit.s3_pip is not None and fit.s2_pip is not None
+    assert fit.learned_pis is not None
+
+    sc = score_interactions(syn.data, fit)
+    assert "pip" in sc.columns and "lfdr" in sc.columns
+    s0 = sc[sc["sample"] == "S0"]
+    called = {tuple(r.split(";")) for r in s0[s0["pip"] > 0.5]["triple"]}
+    assert called == syn.true_3way_triples, f"Expected exact recovery, got {called}"

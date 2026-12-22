@@ -49,6 +49,12 @@ class PriorConfig:
     mu_s3: float = 0.0
     tau_s3: float = 10.0
 
+    # Spike-and-slab hyperparameters (used by ModelC)
+    tau_spike: float = 500.0
+    tau_slab: float = 1.0
+    pi_s2: float = 0.1
+    pi_s3: float = 0.05
+
     alpha_tau: float = 1.0
     beta_tau: float = 0.05
 
@@ -76,7 +82,10 @@ class FitResult:
     r2_prec: np.ndarray | None = None
     s2_mean: np.ndarray | None = None
     s2_prec: np.ndarray | None = None
+    s2_pip: np.ndarray | None = None
+    s3_pip: np.ndarray | None = None
     learned_taus: dict[str, float] | None = None
+    learned_pis: dict[str, float] | None = None
 
     @property
     def tau_mean(self) -> np.ndarray:
@@ -118,11 +127,37 @@ def _gamma_kl(
     )
 
 
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(x, -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-xc))
+
+
+def _spike_slab_kl(
+    mean: np.ndarray,
+    prec: np.ndarray,
+    pip: np.ndarray,
+    pi: float,
+    tau_spike: float,
+    tau_slab: float,
+) -> float:
+    """Exact KL(q(s)q(z) || p(s|z)p(z)) for a continuous Gaussian spike-and-slab prior."""
+    eps = 1e-12
+    phi = np.clip(pip, eps, 1.0 - eps)
+    pi_c = float(np.clip(pi, eps, 1.0 - eps))
+    kl_z = phi * np.log(phi / pi_c) + (1.0 - phi) * np.log((1.0 - phi) / (1.0 - pi_c))
+    e_s2 = mean * mean + 1.0 / prec
+    tau_eff = phi * tau_slab + (1.0 - phi) * tau_spike
+    e_log_tau0 = phi * np.log(tau_slab) + (1.0 - phi) * np.log(tau_spike)
+    kl_s = 0.5 * (tau_eff * e_s2 - 1.0 + np.log(prec) - e_log_tau0)
+    return float(np.sum(kl_z + kl_s))
+
+
 class _BaseCAVIModel:
     """Shared exact mean-field CAVI engine for 3-way CRISPR screens."""
 
     model_name: str = "base"
     include_2way: bool = False
+    use_spike_slab: bool = False
 
     def __init__(
         self,
@@ -133,6 +168,7 @@ class _BaseCAVIModel:
         eb_min_prec: float = 0.05,
         eb_max_prec: float = 1e4,
         saturation_floor: float | None = None,
+        warmup_iters: int = 5,
     ) -> None:
         self.data = data
         self.priors = priors or PriorConfig()
@@ -141,6 +177,7 @@ class _BaseCAVIModel:
         self.eb_min_prec = eb_min_prec
         self.eb_max_prec = eb_max_prec
         self.saturation_floor = saturation_floor
+        self.warmup_iters = max(0, int(warmup_iters))
         if saturation_floor is not None and saturation_floor >= 0:
             raise ValueError(f"saturation_floor must be < 0 (log2 viability floor), got {saturation_floor}")
         self._v0 = float(2.0**saturation_floor) if saturation_floor is not None else 0.0
@@ -210,6 +247,11 @@ class _BaseCAVIModel:
             if not self.fit_efficacy:
                 params["r2_m"][:] = 1.0
                 params["r2_p"][:] = np.inf
+
+        if self.use_spike_slab:
+            params["s3_pip"] = np.full((d.n_triples, L), p.pi_s3, dtype=np.float64)
+            if self.include_2way:
+                params["s2_pip"] = np.full((d.n_pairs, L), p.pi_s2, dtype=np.float64)
 
         # Initialize tau from raw data variance per sample.
         for l_idx in range(L):
@@ -363,7 +405,7 @@ class _BaseCAVIModel:
         v_m: np.ndarray,
         v_p: np.ndarray,
         prior_mu: float,
-        prior_tau: float,
+        prior_tau: float | np.ndarray,
     ) -> None:
         """Exact sequential (Gauss-Seidel) CAVI update for matrix `v` given `u`."""
         G = v_m.shape[0]
@@ -371,15 +413,17 @@ class _BaseCAVIModel:
             return
         u_2 = self._second_moment(u_m, u_p)
         M = self._mask_f
+        pt_is_arr = isinstance(prior_tau, np.ndarray)
 
         for g in range(G):
             rows, ui = adj[g]
             old_m = v_m[g].copy()
             old_p = v_p[g].copy()
             old_2 = self._second_moment(old_m, old_p)
+            pt_g = prior_tau[g] if pt_is_arr else prior_tau
 
             if rows.size == 0:
-                new_p = np.full(v_m.shape[1], prior_tau, dtype=np.float64)
+                new_p = np.full(v_m.shape[1], pt_g, dtype=np.float64) if not pt_is_arr else pt_g.copy()
                 new_m = np.full(v_m.shape[1], prior_mu, dtype=np.float64)
             else:
                 um = u_m[ui, None]
@@ -391,8 +435,8 @@ class _BaseCAVIModel:
                     w_tau = w_tau * w_link[rows]
                 num = np.sum(w_tau * um * res_wo, axis=0)
                 den = np.sum(w_tau * u2, axis=0)
-                new_p = prior_tau + den
-                new_m = (prior_tau * prior_mu + num) / new_p
+                new_p = pt_g + den
+                new_m = (pt_g * prior_mu + num) / new_p
 
                 new_2 = new_m * new_m + 1.0 / new_p
                 t_new = um * new_m[None, :]
@@ -404,6 +448,22 @@ class _BaseCAVIModel:
 
             v_m[g] = new_m
             v_p[g] = new_p
+
+    @staticmethod
+    def _update_pip(
+        mean: np.ndarray,
+        prec: np.ndarray,
+        pi: float,
+        tau_spike: float,
+        tau_slab: float,
+    ) -> np.ndarray:
+        """Exact CAVI update for spike-and-slab posterior inclusion probabilities q(z=1)."""
+        eps = 1e-12
+        pi_c = float(np.clip(pi, eps, 1.0 - eps))
+        logit_pi = float(np.log(pi_c / (1.0 - pi_c)))
+        e_s2 = mean * mean + 1.0 / prec
+        log_odds = logit_pi + 0.5 * float(np.log(tau_slab / tau_spike)) - 0.5 * (tau_slab - tau_spike) * e_s2
+        return _sigmoid(log_odds)
 
     def _soft_floor(self, mu: np.ndarray) -> np.ndarray:
         """Zero-preserving saturating lethality ceiling: log2(v0 + (1 - v0) * 2^mu)."""
@@ -455,6 +515,7 @@ class _BaseCAVIModel:
         pred: np.ndarray,
         var: np.ndarray,
         prior_taus: dict[str, float],
+        prior_pis: dict[str, float],
     ) -> float:
         p = self.priors
         D = self.data.D
@@ -478,9 +539,20 @@ class _BaseCAVIModel:
         ll = float(np.sum(0.5 * n_l * (e_log_tau - np.log(2.0 * np.pi)) - 0.5 * e_tau * sse))
 
         kl = _gaussian_kl(params["y_m"], params["y_p"], p.mu_y, prior_taus["y"])
-        kl += _gaussian_kl(params["s3_m"], params["s3_p"], p.mu_s3, prior_taus["s3"])
-        if self.include_2way:
-            kl += _gaussian_kl(params["s2_m"], params["s2_p"], p.mu_s2, prior_taus["s2"])
+        if self.use_spike_slab:
+            kl += _spike_slab_kl(
+                params["s3_m"], params["s3_p"], params["s3_pip"],
+                prior_pis["s3"], p.tau_spike, p.tau_slab,
+            )
+            if self.include_2way:
+                kl += _spike_slab_kl(
+                    params["s2_m"], params["s2_p"], params["s2_pip"],
+                    prior_pis["s2"], p.tau_spike, p.tau_slab,
+                )
+        else:
+            kl += _gaussian_kl(params["s3_m"], params["s3_p"], p.mu_s3, prior_taus["s3"])
+            if self.include_2way:
+                kl += _gaussian_kl(params["s2_m"], params["s2_p"], p.mu_s2, prior_taus["s2"])
 
         if self.fit_efficacy:
             kl += _gaussian_kl(params["x_m"], params["x_p"], p.mu_x, prior_taus["x"])
@@ -505,6 +577,7 @@ class _BaseCAVIModel:
             "r3": p.tau_r3,
             "s3": p.tau_s3,
         }
+        prior_pis: dict[str, float] = {"s2": p.pi_s2, "s3": p.pi_s3}
 
         def _calc_mae() -> float:
             pred_obs = pred if self.saturation_floor is None else self._soft_floor(pred)
@@ -513,7 +586,7 @@ class _BaseCAVIModel:
                 / np.maximum(np.sum(self._mask_f), 1.0)
             )
 
-        elbo_history = [self._compute_elbo(params, pred, var, prior_taus)]
+        elbo_history = [self._compute_elbo(params, pred, var, prior_taus, prior_pis)]
         mae_history = [_calc_mae()]
 
         converged = False
@@ -546,14 +619,27 @@ class _BaseCAVIModel:
                     p.mu_x, prior_taus["x"],
                 )
 
-            # 2-way updates (Model B only)
+            # 2-way updates (Model B / Model C)
+            use_ss_now = self.use_spike_slab and (it > self.warmup_iters)
             if self.include_2way:
+                if use_ss_now:
+                    pt_s2: float | np.ndarray = (
+                        params["s2_pip"] * p.tau_slab
+                        + (1.0 - params["s2_pip"]) * p.tau_spike
+                    )
+                else:
+                    pt_s2 = p.tau_slab if self.use_spike_slab else prior_taus["s2"]
                 self._update_factor_matrix(
                     pred, var, tau, target, w_link, self._adj_s2,
                     params["r2_m"], params["r2_p"],
                     params["s2_m"], params["s2_p"],
-                    p.mu_s2, prior_taus["s2"],
+                    p.mu_s2, pt_s2,
                 )
+                if use_ss_now:
+                    params["s2_pip"] = self._update_pip(
+                        params["s2_m"], params["s2_p"],
+                        prior_pis["s2"], p.tau_spike, p.tau_slab,
+                    )
                 if self.fit_efficacy:
                     self._update_factor_vector(
                         pred, var, tau, target, w_link, self._adj_r2,
@@ -563,12 +649,24 @@ class _BaseCAVIModel:
                     )
 
             # 3-way updates
+            if use_ss_now:
+                pt_s3: float | np.ndarray = (
+                    params["s3_pip"] * p.tau_slab
+                    + (1.0 - params["s3_pip"]) * p.tau_spike
+                )
+            else:
+                pt_s3 = p.tau_slab if self.use_spike_slab else prior_taus["s3"]
             self._update_factor_matrix(
                 pred, var, tau, target, w_link, self._adj_s3,
                 params["r3_m"], params["r3_p"],
                 params["s3_m"], params["s3_p"],
-                p.mu_s3, prior_taus["s3"],
+                p.mu_s3, pt_s3,
             )
+            if use_ss_now:
+                params["s3_pip"] = self._update_pip(
+                    params["s3_m"], params["s3_p"],
+                    prior_pis["s3"], p.tau_spike, p.tau_slab,
+                )
             if self.fit_efficacy:
                 self._update_factor_vector(
                     pred, var, tau, target, w_link, self._adj_r3,
@@ -577,14 +675,21 @@ class _BaseCAVIModel:
                     p.mu_r3, prior_taus["r3"],
                 )
 
-            # Empirical Bayes prior precision updates (exact ELBO M-step)
+            # Empirical Bayes hyperparameter updates (exact ELBO M-step)
             if self.empirical_bayes:
                 prior_taus["y"] = self._update_eb_precision(params["y_m"], params["y_p"], p.mu_y)
-                prior_taus["s3"] = self._update_eb_precision(params["s3_m"], params["s3_p"], p.mu_s3)
-                if self.include_2way:
-                    prior_taus["s2"] = self._update_eb_precision(
-                        params["s2_m"], params["s2_p"], p.mu_s2
-                    )
+                if self.use_spike_slab:
+                    if use_ss_now:
+                        if params["s3_pip"].size > 0:
+                            prior_pis["s3"] = float(np.clip(np.mean(params["s3_pip"]), 1e-4, 0.99))
+                        if self.include_2way and params["s2_pip"].size > 0:
+                            prior_pis["s2"] = float(np.clip(np.mean(params["s2_pip"]), 1e-4, 0.99))
+                else:
+                    prior_taus["s3"] = self._update_eb_precision(params["s3_m"], params["s3_p"], p.mu_s3)
+                    if self.include_2way:
+                        prior_taus["s2"] = self._update_eb_precision(
+                            params["s2_m"], params["s2_p"], p.mu_s2
+                        )
 
             # Precision update (always reset from fixed prior alpha_tau, beta_tau)
             if self.saturation_floor is None:
@@ -596,7 +701,7 @@ class _BaseCAVIModel:
             params["tau_a"] = p.alpha_tau + 0.5 * self._n_obs_per_sample
             params["tau_b"] = p.beta_tau + 0.5 * err2.sum(axis=0)
 
-            elbo = self._compute_elbo(params, pred, var, prior_taus)
+            elbo = self._compute_elbo(params, pred, var, prior_taus, prior_pis)
             mae = _calc_mae()
             elbo_history.append(elbo)
             mae_history.append(mae)
@@ -625,7 +730,10 @@ class _BaseCAVIModel:
             r2_prec=params.get("r2_p"),
             s2_mean=params.get("s2_m"),
             s2_prec=params.get("s2_p"),
+            s2_pip=params.get("s2_pip"),
+            s3_pip=params.get("s3_pip"),
             learned_taus=dict(prior_taus),
+            learned_pis=dict(prior_pis) if self.use_spike_slab else None,
         )
 
 
@@ -634,10 +742,20 @@ class ModelA(_BaseCAVIModel):
 
     model_name = "ModelA"
     include_2way = False
+    use_spike_slab = False
 
 
 class ModelB(_BaseCAVIModel):
-    """Hierarchical 3-way model (1-way + 2-way + 3-way terms)."""
+    """Hierarchical 3-way model (1-way + 2-way + 3-way terms, Gaussian priors)."""
 
     model_name = "ModelB"
     include_2way = True
+    use_spike_slab = False
+
+
+class ModelC(_BaseCAVIModel):
+    """Hierarchical 3-way model with continuous Gaussian spike-and-slab priors on s2 and s3."""
+
+    model_name = "ModelC"
+    include_2way = True
+    use_spike_slab = True

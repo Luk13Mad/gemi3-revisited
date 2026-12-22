@@ -1,9 +1,12 @@
 /target
 .idea
-Gemi3/.idea
 .DS_Store
 Gemi3/.idea/
 Gemi3/__pycache__/
+__pycache__/
+.venv/
+.pytest_cache/
+data/
 run.py
 build/
 dist/

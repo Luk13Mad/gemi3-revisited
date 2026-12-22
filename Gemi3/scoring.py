@@ -61,6 +61,7 @@ def score_interactions(data: ScreenData, fit: FitResult) -> pd.DataFrame:
         z = eff / np.maximum(sd, 1e-12)
         pvals = 2.0 * norm.sf(np.abs(z))
         fdr = benjamini_hochberg(pvals)
+        pip = fit.s3_pip[:, l_idx] if fit.s3_pip is not None else None
 
         for t_idx, (g1, g2, g3) in enumerate(data.triple_names):
             i1, i2, i3 = gene_to_idx[g1], gene_to_idx[g2], gene_to_idx[g3]
@@ -82,6 +83,10 @@ def score_interactions(data: ScreenData, fit: FitResult) -> pd.DataFrame:
                     + fit.y_mean[i3, l_idx]
                 ),
             }
+            if pip is not None:
+                p_inc = float(pip[t_idx])
+                row["pip"] = p_inc
+                row["lfdr"] = 1.0 - p_inc
             if fit.s2_mean is not None:
                 p_vals_2 = []
                 for pair in ((g1, g2), (g1, g3), (g2, g3)):

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from Gemi3 import ModelA, ModelB, ModelC, ScreenData, load_in4mer, load_kuzmin_2018, load_zhou_2020, score_interactions, simulate_screen
 from Gemi3.models import PriorConfig
+
+HAS_IN4MER = Path("data/in4mer/In4mer_4screens_reagent_level_log_fold_change_cleandup.txt").exists()
+HAS_KUZMIN = Path("data/kuzmin2018/Data_File_S1_raw.tsv").exists()
 
 
 def _assert_elbo_monotonic(elbo_history: list[float], tol: float = 1e-6) -> None:
@@ -154,6 +159,7 @@ def test_zhou_2020_smoke() -> None:
     assert np.all(np.isfinite(scores_b["p_value"]))
 
 
+@pytest.mark.skipif(not HAS_IN4MER, reason="in4mer dataset not present locally")
 def test_in4mer_multi_sample_smoke() -> None:
     data = load_in4mer(complete_only=True)
     assert data.n_samples == 5
@@ -219,6 +225,7 @@ def test_saturation_floor_valid_and_finite() -> None:
     assert fit.mae_history[-1] < 0.1
 
 
+@pytest.mark.skipif(not HAS_KUZMIN, reason="Kuzmin 2018 dataset not present locally")
 def test_kuzmin_2018_trigenic_correlation() -> None:
     from scipy.stats import spearmanr
 
@@ -253,17 +260,75 @@ def test_model_c_spike_and_slab_perfect_synthetic_separation() -> None:
     )
     fit = ModelC(
         syn.data,
-        priors=PriorConfig(tau_spike=500.0, tau_slab=1.0),
+        priors=PriorConfig(tau_slab=1.0),
         empirical_bayes=True,
-        warmup_iters=5,
     ).fit(max_iter=100, tol=1e-5)
 
-    _assert_elbo_monotonic(fit.elbo_history[5:])
+    _assert_elbo_monotonic(fit.elbo_history)
     assert fit.s3_pip is not None and fit.s2_pip is not None
     assert fit.learned_pis is not None
 
     sc = score_interactions(syn.data, fit)
-    assert "pip" in sc.columns and "lfdr" in sc.columns
+    assert {"pip", "lfdr", "fdr_lethality", "fdr_recovery"}.issubset(sc.columns)
     s0 = sc[sc["sample"] == "S0"]
     called = {tuple(r.split(";")) for r in s0[s0["pip"] > 0.5]["triple"]}
     assert called == syn.true_3way_triples, f"Expected exact recovery, got {called}"
+
+
+def test_model_c_pooled_student_t_elbo_and_recovery() -> None:
+    syn = simulate_screen(
+        n_genes=8,
+        guides_per_gene=2,
+        n_samples=3,
+        n_2way_hits=2,
+        n_3way_hits=2,
+        effect_2way=-1.2,
+        effect_3way=-1.4,
+        noise_sd=0.15,
+        seed=11,
+    )
+    # Inject a few extreme outlier constructs to verify Student-t robustness
+    d_out = syn.data.D.copy()
+    d_out[0, 0] = 6.0
+    d_out[5, 1] = -6.0
+    data_out = ScreenData(
+        D=d_out,
+        mask=syn.data.mask,
+        samples=syn.data.samples,
+        guides=syn.data.guides,
+        genes=syn.data.genes,
+        pair_names=syn.data.pair_names,
+        triple_names=syn.data.triple_names,
+        guide_idx=syn.data.guide_idx,
+        gene_idx=syn.data.gene_idx,
+        active_1=syn.data.active_1,
+        guide_pair_idx=syn.data.guide_pair_idx,
+        gene_pair_idx=syn.data.gene_pair_idx,
+        active_2=syn.data.active_2,
+        guide_triple_idx=syn.data.guide_triple_idx,
+        gene_triple_idx=syn.data.gene_triple_idx,
+        active_3=syn.data.active_3,
+        n_dropped_same_gene=syn.data.n_dropped_same_gene,
+        n_guide_pairs=syn.data.n_guide_pairs,
+        n_guide_triples=syn.data.n_guide_triples,
+    )
+
+    fit = ModelC(
+        data_out,
+        priors=PriorConfig(tau_slab=1.0),
+        empirical_bayes=True,
+        pool_samples=True,
+        student_t_df=5.0,
+    ).fit(max_iter=80, tol=1e-5)
+
+    _assert_elbo_monotonic(fit.elbo_history)
+    assert fit.obs_weight is not None
+    # Outliers should be strongly downweighted relative to typical observations
+    assert fit.obs_weight[0, 0] < 0.2
+    assert fit.obs_weight[5, 1] < 0.2
+
+    sc = score_interactions(data_out, fit)
+    assert {"pan_effect", "pan_pip", "pan_lfdr"}.issubset(sc.columns)
+    pan = sc.drop_duplicates("triple")
+    called_pan = {tuple(r.split(";")) for r in pan[pan["pan_pip"] > 0.5]["triple"]}
+    assert syn.true_3way_triples.issubset(called_pan)
